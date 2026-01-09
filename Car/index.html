@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>3D Arcade Racing - Rebuilt</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #222;
+            font-family: sans-serif;
+        }
+
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #fff;
+            font-size: 18px;
+            font-weight: bold;
+            text-shadow: 1px 1px 2px #000;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+            pointer-events: none;
+        }
+
+        #controls-hint {
+            position: absolute;
+            bottom: 20px;
+            width: 100%;
+            text-align: center;
+            color: #aaa;
+            font-size: 14px;
+            pointer-events: none;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.js",
+                "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+            }
+        }
+    </script>
+</head>
+
+<body>
+    <div id="hud">Speed: 0 km/h<br>WASD to Drive<br>space to Brake<br>R to Reset</div>
+    <div id="controls-hint">Basic Physics Car | v2.0 Clean Slate</div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import * as CANNON from 'cannon-es';
+
+        // --- GLOBAL VARIABLES ---
+        let scene, camera, renderer;
+        let world, carBody, vehicle;
+        let carMesh, wheelMeshes = [];
+        let input = { up: false, down: false, left: false, right: false, brake: false };
+        let lastTime = performance.now();
+
+        // Game State
+        let gameState = {
+            lap: 1,
+            totalLaps: 3,
+            checkpointsPassed: 0,
+            startTime: 0,
+            isRacing: false
+        };
+
+        const CONFIG = {
+            chassisSize: [2, 0.5, 4],
+            mass: 150,
+            wheelRadius: 0.5,
+            engineForce: 800,
+            brakeForce: 100,
+            steerAngle: 0.5,
+            trackSize: 200,
+            trackWidth: 40
+        };
+
+        init();
+        animate();
+
+        function init() {
+            // 1. THREE.JS SETUP
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x87CEEB); // Sky Blue
+            scene.fog = new THREE.Fog(0x87CEEB, 20, 150);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 500);
+            camera.position.set(0, 20, -20);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            // Lights
+            const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambient);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(50, 100, 50);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 2048;
+            dirLight.shadow.mapSize.height = 2048;
+            dirLight.shadow.camera.left = -150;
+            dirLight.shadow.camera.right = 150;
+            dirLight.shadow.camera.top = 150;
+            dirLight.shadow.camera.bottom = -150;
+            scene.add(dirLight);
+
+            // 2. PHYSICS WORLD
+            world = new CANNON.World();
+            world.gravity.set(0, -9.82, 0);
+            world.broadphase = new CANNON.NaiveBroadphase();
+
+            // Materials
+            const groundMat = new CANNON.Material();
+            const carMat = new CANNON.Material();
+            const wallMat = new CANNON.Material();
+
+            // Interaction
+            const carGround = new CANNON.ContactMaterial(groundMat, carMat, {
+                friction: 0.3,
+                restitution: 0.0,
+                contactEquationStiffness: 1e6,
+            });
+            const carWall = new CANNON.ContactMaterial(wallMat, carMat, {
+                friction: 0.0, // Frictionless walls to slide
+                restitution: 0.1
+            });
+            world.addContactMaterial(carGround);
+            world.addContactMaterial(carWall);
+
+            // 3. TRACK & ENV
+            createTrack(groundMat, wallMat);
+            createCheckpoints();
+
+            // 4. CAR SETUP
+            createCar(carMat);
+
+            // 5. INPUTS
+            window.addEventListener('keydown', (e) => handleKey(e.key, true));
+            window.addEventListener('keyup', (e) => handleKey(e.key, false));
+            window.addEventListener('resize', onResize);
+
+            // Start Logic
+            gameState.startTime = Date.now();
+            gameState.isRacing = true;
+        }
+
+        function createTrack(groundMat, wallMat) {
+            // A. Ground (Asphalt & Grass)
+            // Physics Ground
+            const groundBody = new CANNON.Body({ mass: 0, material: groundMat });
+            groundBody.addShape(new CANNON.Plane());
+            groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+            world.addBody(groundBody);
+
+            // Visual Asphalt
+            const geo = new THREE.PlaneGeometry(CONFIG.trackSize + 20, CONFIG.trackSize + 20);
+            const mat = new THREE.MeshPhongMaterial({ color: 0x555555 });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.rotation.x = -Math.PI / 2;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            // Visual Grass (Below)
+            const grassGeo = new THREE.PlaneGeometry(1000, 1000);
+            const grassMat = new THREE.MeshPhongMaterial({ color: 0x4CAF50 });
+            const grass = new THREE.Mesh(grassGeo, grassMat);
+            grass.rotation.x = -Math.PI / 2;
+            grass.position.y = -0.1;
+            scene.add(grass);
+
+            // B. Walls (Inner & Outer Loops)
+            const TS = CONFIG.trackSize;
+            const TW = CONFIG.trackWidth;
+
+            // Outer Boundary
+            createWallRect(0, 0, TS, TS, wallMat);
+            // Inner Island
+            createWallRect(0, 0, TS - TW * 2, TS - TW * 2, wallMat);
+        }
+
+        function createWallRect(x, z, w, d, material) {
+            const h = 4;
+            const th = 2; // Thickness
+
+            // 4 Walls
+            createWall(x, z + d / 2, w + th, th, h, material); // Top
+            createWall(x, z - d / 2, w + th, th, h, material); // Bottom
+            createWall(x + w / 2, z, th, d + th, h, material); // Right
+            createWall(x - w / 2, z, th, d + th, h, material); // Left
+        }
+
+        function createWall(x, z, w, d, h, material) {
+            // Physics
+            const shape = new CANNON.Box(new CANNON.Vec3(w / 2, h / 2, d / 2));
+            const body = new CANNON.Body({ mass: 0, material: material });
+            body.addShape(shape);
+            body.position.set(x, h / 2, z);
+            world.addBody(body);
+
+            // Visual
+            const geo = new THREE.BoxGeometry(w, h, d);
+            const mat = new THREE.MeshPhongMaterial({ color: 0xCC3333 }); // Red Walls
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.copy(body.position);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+        }
+
+        function createCheckpoints() {
+            // Triggers at 4 cardinal points
+            const r = (CONFIG.trackSize - CONFIG.trackWidth) / 2 + 10;
+
+            // 0:Top(Start), 1:Right, 2:Bottom, 3:Left
+            // Note: Z is forward. 
+            // Start Line at Z=High? No, createCar spawns at 0,4,0.
+            // Let's spawn car at Z=80 (Bottom of Top Lane).
+            // Triggers:
+            createTrigger(0, r, 20, 40, 0); // Top (Start/Finish)
+            createTrigger(r, 0, 40, 20, 1); // Right
+            createTrigger(0, -r, 20, 40, 2); // Bottom
+            createTrigger(-r, 0, 40, 20, 3); // Left
+        }
+
+        function createTrigger(x, z, w, d, id) {
+            const shape = new CANNON.Box(new CANNON.Vec3(w / 2, 5, d / 2));
+            const body = new CANNON.Body({ mass: 0, isTrigger: true });
+            body.addShape(shape);
+            body.position.set(x, 2, z);
+            body.checkpointId = id;
+
+            body.addEventListener("collide", (e) => {
+                // Check if car
+                if (e.body.id === carBody.id) handleCheckpoint(id);
+            });
+            world.addBody(body);
+
+            // Visual Debug Line
+            if (id === 0) {
+                const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, 0.1, d), new THREE.MeshBasicMaterial({ color: 0xffff00, opacity: 0.5, transparent: true }));
+                mesh.position.copy(body.position);
+                mesh.position.y = 0.1;
+                scene.add(mesh);
+            }
+        }
+
+        function handleCheckpoint(id) {
+            if (!gameState.isRacing) return;
+
+            // Logic: 0 -> 1 -> 2 -> 3 -> 0
+            const next = (gameState.checkpointsPassed % 4); // Expected next checkpoint ID? 
+            // Wait, ID 0 is start.
+            // Sequence: Start(0) -> 1 -> 2 -> 3 -> Finish(0)
+
+            // If we hit the expected next checkpoint:
+            // 0 -> 1
+            if (id === 1 && gameState.checkpointsPassed === 0) gameState.checkpointsPassed = 1;
+            else if (id === 2 && gameState.checkpointsPassed === 1) gameState.checkpointsPassed = 2;
+            else if (id === 3 && gameState.checkpointsPassed === 2) gameState.checkpointsPassed = 3;
+            else if (id === 0 && gameState.checkpointsPassed === 3) {
+                // LAP COMPLETE
+                gameState.checkpointsPassed = 0;
+                gameState.lap++;
+                if (gameState.lap > gameState.totalLaps) {
+                    gameState.isRacing = false;
+                    const finalTime = ((Date.now() - gameState.startTime) / 1000).toFixed(2);
+                    document.getElementById('hud').innerHTML = `<span style="color:#0f0; font-size:30px">🏆 FINISHED!</span><br>Time: ${finalTime}s`;
+                    return;
+                }
+            }
+            // Allow passing 0 at start without penalty
+        }
+
+        function createCar(material) {
+            // A. Chassis Body
+            const shape = new CANNON.Box(new CANNON.Vec3(CONFIG.chassisSize[0] / 2, CONFIG.chassisSize[1] / 2, CONFIG.chassisSize[2] / 2));
+            carBody = new CANNON.Body({ mass: CONFIG.mass, material: material });
+            carBody.addShape(shape);
+            // Spawn at Top of the loop (Z=80)
+            carBody.position.set(0, 4, 80);
+            carBody.angularDamping = 0.9; // High damping to stop flips
+
+            // B. Raycast Vehicle
+            vehicle = new CANNON.RaycastVehicle({
+                chassisBody: carBody,
+                indexRightAxis: 0,
+                indexUpAxis: 1,
+                indexForwardAxis: 2
+            });
+
+            // Wheel Config
+            const wheelOpts = {
+                radius: CONFIG.wheelRadius,
+                directionLocal: new CANNON.Vec3(0, -1, 0),
+                suspensionStiffness: 40,
+                suspensionRestLength: 0.6,
+                frictionSlip: 2.0,
+                dampingRelaxation: 2.3,
+                dampingCompression: 4.4,
+                maxSuspensionForce: 100000,
+                rollInfluence: 0.05,
+                axleLocal: new CANNON.Vec3(1, 0, 0),
+                chassisConnectionPointLocal: new CANNON.Vec3(0, 0, 0),
+                maxSuspensionTravel: 0.3,
+                customSlidingRotationalSpeed: -30,
+                useCustomSlidingRotationalSpeed: true
+            };
+
+            // Add wheels (FR, FL, BL, BR)
+            // Front Left
+            wheelOpts.chassisConnectionPointLocal.set(1.2, 0, 1.5);
+            vehicle.addWheel(wheelOpts);
+            // Front Right
+            wheelOpts.chassisConnectionPointLocal.set(-1.2, 0, 1.5);
+            vehicle.addWheel(wheelOpts);
+            // Back Left
+            wheelOpts.chassisConnectionPointLocal.set(1.2, 0, -1.5);
+            vehicle.addWheel(wheelOpts);
+            // Back Right
+            wheelOpts.chassisConnectionPointLocal.set(-1.2, 0, -1.5);
+            vehicle.addWheel(wheelOpts);
+
+            vehicle.addToWorld(world);
+
+            // C. Visuals
+            // Chassis
+            const chassisGeo = new THREE.BoxGeometry(CONFIG.chassisSize[0], CONFIG.chassisSize[1], CONFIG.chassisSize[2]);
+            const chassisMat = new THREE.MeshPhongMaterial({ color: 0xe63946 });
+            carMesh = new THREE.Mesh(chassisGeo, chassisMat);
+            carMesh.castShadow = true;
+            // Cabin (to indicate front)
+            const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.4, 2), new THREE.MeshPhongMaterial({ color: 0x333333 }));
+            cabin.position.set(0, 0.5, 0.5);
+            carMesh.add(cabin);
+            scene.add(carMesh);
+
+            // Wheels
+            const wGeo = new THREE.CylinderGeometry(CONFIG.wheelRadius, CONFIG.wheelRadius, CONFIG.wheelRadius, 16);
+            wGeo.rotateZ(Math.PI / 2);
+            const wMat = new THREE.MeshPhongMaterial({ color: 0x222222 });
+
+            for (let i = 0; i < 4; i++) {
+                const wMesh = new THREE.Mesh(wGeo, wMat);
+                wMesh.castShadow = true;
+                wheelMeshes.push(wMesh);
+                scene.add(wMesh);
+            }
+        }
+
+        function handleKey(key, isPressed) {
+            if (key === 'w' || key === 'ArrowUp') input.up = isPressed;
+            if (key === 's' || key === 'ArrowDown') input.down = isPressed;
+            if (key === 'a' || key === 'ArrowLeft') input.left = isPressed;
+            if (key === 'd' || key === 'ArrowRight') input.right = isPressed;
+            if (key === ' ') input.brake = isPressed;
+            if (key.toLowerCase() === 'r' && isPressed) resetCar();
+        }
+
+        function resetCar() {
+            carBody.position.set(0, 4, 80);
+            carBody.quaternion.set(0, 0, 0, 1);
+            carBody.velocity.set(0, 0, 0);
+            carBody.angularVelocity.set(0, 0, 0);
+        }
+
+        function updatePhysics(dt) {
+            if (!vehicle) return;
+
+            // Apply Controls - Inverted for correct direction
+            const force = input.up ? -CONFIG.engineForce : (input.down ? CONFIG.engineForce / 2 : 0);
+            const steer = input.left ? CONFIG.steerAngle : (input.right ? -CONFIG.steerAngle : 0);
+            const brake = input.brake ? CONFIG.brakeForce : 0;
+
+            // 4WD
+            vehicle.applyEngineForce(force, 0);
+            vehicle.applyEngineForce(force, 1);
+            vehicle.applyEngineForce(force, 2);
+            vehicle.applyEngineForce(force, 3);
+
+            vehicle.setSteeringValue(steer, 0);
+            vehicle.setSteeringValue(steer, 1);
+
+            vehicle.setBrake(brake, 0);
+            vehicle.setBrake(brake, 1);
+            vehicle.setBrake(brake, 2);
+            vehicle.setBrake(brake, 3);
+
+            // IMPORTANT: Update Vehicle Internals
+            vehicle.updateVehicle(dt);
+
+            // Ensure car doesn't fall forever
+            if (carBody.position.y < -10) resetCar();
+        }
+
+        function updateVisuals() {
+            if (!carMesh) return;
+            // Sync Chassis
+            carMesh.position.copy(carBody.position);
+            carMesh.quaternion.copy(carBody.quaternion);
+
+            // Sync Wheels
+            for (let i = 0; i < vehicle.wheelInfos.length; i++) {
+                vehicle.updateWheelTransform(i);
+                const t = vehicle.wheelInfos[i].worldTransform;
+                wheelMeshes[i].position.copy(t.position);
+                wheelMeshes[i].quaternion.copy(t.quaternion);
+            }
+
+            // Update HUD
+            const speed = Math.round(carBody.velocity.length() * 3.6);
+            const time = ((Date.now() - gameState.startTime) / 1000).toFixed(2);
+            const lapText = gameState.isRacing ? `Lap: ${gameState.lap}/${gameState.totalLaps}` : "FINISHED";
+
+            document.getElementById('hud').innerHTML = `
+                Speed: ${speed} km/h<br>
+                ${lapText}<br>
+                Time: ${time}<br>
+                <span style="font-size:14px; color:#aaa">WASD to Drive | Space Brake | R Reset</span>
+            `;
+        }
+
+        function updateCamera() {
+            if (!carMesh) return;
+            const carPos = carMesh.position;
+            // Smooth follow
+            const offset = new THREE.Vector3(0, 6, -12); // Behind and above
+            offset.applyQuaternion(carMesh.quaternion);
+            const targetPos = new THREE.Vector3().copy(carPos).add(offset);
+            camera.position.lerp(targetPos, 0.1);
+            camera.lookAt(carPos);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const now = performance.now();
+            const dt = Math.min((now - lastTime) / 1000, 0.1); // Cap dt
+            lastTime = now;
+
+            // Step Physics
+            updatePhysics(dt);
+            world.step(1 / 60, dt, 3); // Fixed time step with catch-up
+
+            // Update Scene
+            updateVisuals();
+            updateCamera();
+            renderer.render(scene, camera);
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+
+</html>
